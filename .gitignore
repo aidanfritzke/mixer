@@ -1,6 +1,11 @@
-# Builds
-fpga/build/*
-!fpga/build/.gitkeep
+# FPGA build: scripts in fpga/build are tracked; generated output is not
+fpga/build/out/
+
+# FPGA simulation output (VUnit) and generated test vectors
+vunit_out/
+
+# MCU build output (CMake)
+mcu/build/
 
 # Vivado generated files
 .Xil/
