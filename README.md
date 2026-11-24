@@ -1,0 +1,5 @@
+# 1.0 Mixer
+
+This is a two-deck, club-style DJ mixer. The Basys 3 FPGA processes all audio sample by sample at 48 kHz, and an STM32 Nucleo reads the controls and sends parameters to it over SPI. The project is built to portfolio standard: real-time audio HDL, bit-exact verification, and a microcontroller-to-FPGA register interface, the same split used in commercial mixers.
+
+Implementation by Claude Opus 5.5 with comments-by-humans (github.com/aidanfritzke/comments-by-humans).
