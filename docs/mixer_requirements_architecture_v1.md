@@ -1,6 +1,6 @@
 # FPGA DJ mixer: requirements and architecture
 
-Nov 24, 2026 · @fritzke · Document revision 1.2
+Nov 24, 2026 · @fritzke · Document revision 1.3
 
 ### Revision history
 
@@ -9,6 +9,7 @@ Nov 24, 2026 · @fritzke · Document revision 1.2
 | 1.0 | Nov 24, 2026 | First release |
 | 1.1 | Nov 24, 2026 | Repository layout; system block diagram; FPGA revision and build registers (FR-23); standalone mode (FR-24); verification and regression requirements (VR-01 to VR-11); golden model moved to v2 in favor of a floating-point reference; SVF a1 computed in the FPGA; integer MMCM settings; SPI at 5.625 MHz on SPI2 with CRC on reads; saturating arithmetic (PR-16); echo storage scaling; filter mode crossfade; switch functions moved into the FPGA; status indicators on the 7-segment decimal points; safe STM32 restart; multiplexer timing and filtering |
 | 1.2 | Nov 24, 2026 | Register bit fields and fixed-point alignment defined; send step sends one frame per contiguous run of changed registers; full resend every second and after a dropped frame; STATUS.READY check on replies; CLEAR_OVERFLOW needs a COMMIT; firmware UI state survives a restart; STM32 firmware delivered in `mcu/` |
+| 1.3 | Nov 24, 2026 | Aligned with the delivered firmware: COMMIT updates the active bank on receipt and the DSP samples it at the frame strobe; write data is staged until its CRC passes; SCRATCH bypasses the shadow bank; reply to a read with a bad header CRC; malformed-frame rules; CLEAR_OVERFLOW self-clears; register reset defaults and standalone-mode values; ECHO_DELAY clamped to the echo depth; vendor-free `audio_timebase` split from `clk_gen`; SPI split into `spi_slave`, `spi_frame_ctrl` and `reg_file`; shared `sync_2ff`, `crc8` and `mac_32x25` modules |
 
 ## Overview
 
@@ -184,7 +185,7 @@ One system clock drives everything. Each 48 kHz frame gives 2,048 clock cycles, 
 ### Clocking and timing
 
 - An MMCM turns the 100 MHz oscillator into a system clock near 98.304 MHz (8 x 12.288 MHz). D = 5, M = 59 and O = 12 give a 1,180 MHz VCO and 98.333 MHz, so Fs is about 48.014 kHz (+0.03%). All three values are integers, which avoids the extra jitter of the MMCM's fractional mode. The VCO stays inside the 1,200 MHz limit of speed grade -1. Confirm the values and the reported jitter in the Vivado Clocking Wizard.
-- Counters derive every audio clock from that system clock: MCLK = sys/8 (256 Fs), SCLK = sys/32 (64 Fs), LRCK = sys/2048 (Fs). Drive them out through ODDR output registers.
+- Counters derive every audio clock from that system clock: MCLK = sys/8 (256 Fs), SCLK = sys/32 (64 Fs), LRCK = sys/2048 (Fs). Drive them out through ODDR output registers. The counters live in `audio_timebase`, a vendor-free block inside `mixer_core`, so the I2S logic and the frame strobe simulate without vendor libraries; `clk_gen` holds only the MMCM and the reset synchronizer.
 - All audio logic runs in this one clock domain, with a frame strobe every 2,048 cycles. The small rate error is harmless, because the FPGA clocks every converter.
 - Reset: a synchronous, active-high reset is released through a synchronizer once the MMCM reports lock.
 
@@ -224,6 +225,7 @@ Bypass (FR-21, PR-08): Deck A in goes to master out and Deck B in goes to cue ou
 - Samples are stored at 16 bits (Q0.15, full scale = 0 dBFS). The write path saturates at 0 dBFS, then reduces to 16 bits with TPDF dither. Each RAMB36 is set to 32K x 1, so the line uses 32 of the 50 blocks.
 - A 1-beat echo is available at 88 BPM and above. At slower tempos the firmware limits the beat fraction.
 - A gentle low-pass filter in the feedback path makes each repeat slightly darker. Firmware limits feedback to at most 0.9.
+- ECHO_DELAY is clamped to the depth generic minus one, so a reduced depth never reads outside the line.
 - When the delay time changes, the output crossfades from the old read position to the new one over about 10 ms, so there is no click.
 - The dither generator is a fixed-seed LFSR, and a generic disables it, so testbenches get repeatable results.
 
@@ -253,14 +255,18 @@ The board-level top holds every Xilinx primitive. The core below it uses none, s
 
 ```
 mixer_top            board level: pins, MMCM, ODDR, USR_ACCESSE2
-├── clk_gen          MMCM, reset synchronizer, frame strobe, clock enables
-├── i2s_clk_out      MCLK/SCLK/LRCK to both Pmods
+├── clk_gen          MMCM and reset synchronizer
+├── i2s_clk_out      ODDR outputs: MCLK/SCLK/LRCK to both Pmods
 └── mixer_core       vendor-free; system simulation target
+    ├── audio_timebase   clock-phase counters, frame strobe, I2S bit enables
     ├── i2s_rx x2, i2s_tx x2
-    ├── spi_slave -> reg_file   shadow and active banks, CRC-8, ID and revision registers
+    ├── spi_slave        synchronizers, byte shift in and out, CS framing
+    ├── spi_frame_ctrl   command decode, crc8, 32-word staging buffer
+    ├── reg_file         shadow and active banks, commit, read mux, ERR_COUNT, link watchdog
     ├── switch_sync      synchronizers and debounce for the board switches
     ├── param_smoother   one-pole ramp per parameter, SVF mode weights
     ├── dsp_sequencer    per-frame schedule
+    │   ├── mac_32x25       shared 32 x 25 multiply-accumulate (two DSP48E1)
     │   ├── biquad_engine   isolator EQ, coefficient ROM
     │   ├── svf_engine      sweep filters, per-sample a1 refinement
     │   ├── mix_engine      gains, buses, headphone blend
@@ -271,12 +277,15 @@ mixer_top            board level: pins, MMCM, ODDR, USR_ACCESSE2
     └── test_tone        NCO and sine table
 ```
 
+`sync_2ff` (2-flop synchronizer) and `crc8` (CRC-8/SMBUS byte update) are shared building blocks used wherever they are needed.
+
 Shared packages: `mixer_pkg` (types, Q formats, rounding and saturation functions), `mixer_regs_pkg` (register addresses and fields), `mixer_version_pkg` (FPGA_REV), and `eq_coeff_pkg` (generated EQ coefficients).
 
 Written in VHDL-2008. Fixed-point math uses numeric\_std signed types with explicit widths, so every rounding point is visible in the code.
 
 ### Design rules
 
+- All RTL and testbenches follow the coding standards in `fpga/docs/design_practices.md` (VSG): naming, casing, suffixes, reset policy and component declarations.
 - One entity per file, with the file named after the entity. No latches, no gated clocks, and no clocks generated in logic other than the I2S outputs.
 - Every asynchronous input passes through a 2-flop synchronizer whose flops carry the ASYNC_REG attribute. The constraints cover these paths, so report_cdc shows only the documented crossings.
 - Xilinx primitives appear only in `mixer_top` and `clk_gen`.
@@ -343,18 +352,18 @@ The Controls and Protocol layers have no hardware dependence, so they build and 
 
 ## FPGA-STM32 interface
 
-The link is SPI mode 0 at 5.625 MHz, with the STM32 as master on SPI2. SPI2 runs from the 45 MHz APB1 clock, and 45 MHz / 8 = 5.625 MHz; the F446 cannot produce exactly 8 MHz at a 180 MHz system clock. Registers are 32 bits wide and double-buffered, and a commit applies them together at the next audio frame.
+The link is SPI mode 0 at 5.625 MHz, with the STM32 as master on SPI2. SPI2 runs from the 45 MHz APB1 clock, and 45 MHz / 8 = 5.625 MHz; the F446 cannot produce exactly 8 MHz at a 180 MHz system clock. Registers are 32 bits wide and double-buffered, and a commit applies them together; the DSP picks up the new values at the next audio frame.
 
 ### Protocol
 
 - **Signals**: SCK, MOSI, MISO and CS on port JC, plus READY from the FPGA to the STM32. On the Nucleo, SPI2 uses PB13 (SCK), PB14 (MISO) and PB15 (MOSI), with PB12 as CS driven as a GPIO. This keeps the SPI off PA5 to PA7, so PA6 and PA7 stay free for the ADC. The boards share ground, but their 3.3 V rails stay separate.
 - **Synchronization**: the FPGA samples the SPI lines with its system clock through 2-flop synchronizers. This needs SCK at or below sys/8, about 12 MHz. At 5.625 MHz, MISO has about 89 ns of setup margin per half-cycle, ample for synchronizer delay.
-- **Framing**: CS falling starts a frame. CS rising before a frame is complete aborts it, nothing is written, and the framing error counter increments.
+- **Framing**: CS falling starts a frame. CS rising before a frame is complete aborts it, nothing is written, and the framing error counter increments. An unknown CMD or a COUNT of 0 or above 32 also drops the frame and increments the framing error counter. Bytes clocked after a complete frame are ignored until CS rises. MISO drives 0 outside a read reply.
 - **CRC**: CRC-8 with polynomial 0x07, initial value 0x00, no reflection and no final XOR (CRC-8/SMBUS). It detects every single-bit error, every error with an odd number of bits and every burst of up to 8 bits.
-- **Write frame**: CMD (0x01) · ADDR · COUNT (1 to 32) · COUNT x 32-bit data, most significant byte first · CRC-8 over the whole frame. Addresses auto-increment. A frame with a bad CRC is dropped, and the CRC error counter increments. Writes to read-only or undefined addresses are ignored.
-- **Read frame**: CMD (0x02) · ADDR · COUNT · CRC-8 over those three bytes · one turnaround byte. The FPGA then shifts COUNT x 32-bit data out on MISO, followed by a CRC-8 over the returned data.
-- **Commit**: writes land in shadow registers. COMMIT copies them to the active bank at the next frame boundary, so related values (SVF g and k, both deck gains) change on the same sample. Write 0x00000001 to COMMIT; other values are reserved.
-- **Read-back**: writable registers read back their active value.
+- **Write frame**: CMD (0x01) · ADDR · COUNT (1 to 32) · COUNT x 32-bit data, most significant byte first · CRC-8 over the whole frame. Addresses auto-increment. The data is held in a 32-word staging buffer and copied to the shadow registers only after the CRC passes, so a corrupt frame never reaches a COMMIT. A frame with a bad CRC is dropped, and the CRC error counter increments. Writes to read-only or undefined addresses are ignored.
+- **Read frame**: CMD (0x02) · ADDR · COUNT · CRC-8 over those three bytes · one turnaround byte. The FPGA then shifts COUNT x 32-bit data out on MISO, followed by a CRC-8 over the returned data. If the header CRC is bad, the FPGA returns zero data followed by a CRC byte of 0xFF, which the STM32 always rejects (the CRC of zero data is 0x00), and the CRC error counter increments. Clear-on-read registers are not cleared by a rejected read.
+- **Commit**: writes land in shadow registers. COMMIT copies them to the active bank as soon as its frame is accepted, and the DSP samples the active bank only at the frame strobe, so related values (SVF g and k, both deck gains) change on the same sample. Copying on receipt also means a write that follows a COMMIT within one audio frame cannot overtake it. Write 0x00000001 to COMMIT; other values are reserved.
+- **Read-back**: writable registers read back their active value. SCRATCH is the exception: it is written directly, with no shadow or COMMIT, so the link test reads back what it just wrote.
 - **Link watchdog**: if no valid write frame arrives for 100 ms, the FPGA sets LINK_LOST and holds the last values. The next valid write frame clears it.
 
 ### Register map
@@ -367,9 +376,9 @@ The link is SPI mode 0 at 5.625 MHz, with the STM32 as master on SPI2. SPI2 runs
 | 0x03 | BUILD_TIME | R | 32-bit | Bitstream timestamp from USR_ACCESSE2 (Vivado TIMESTAMP format) |
 | 0x04 | STATUS | R | Bit fields | READY, MUTED, LINK_LOST, CLIP_MASTER, CLIP_HP, OVERFLOW (sticky), TEST_ACTIVE, STANDALONE, switch states SW0 to SW7 |
 | 0x05 | ERR_COUNT | R | 2 x 16 bits | CRC errors, framing errors; saturating, cleared on read |
-| 0x06 | CONTROL | R/W | Bit fields | MUTE (resets to 1), SPLIT_CUE, CLEAR_OVERFLOW (applied by COMMIT like every other bit; reads 0) |
-| 0x07 | COMMIT | W | 1 bit | Write 1: apply shadow registers at the next frame |
-| 0x08 | SCRATCH | R/W | 32-bit | Link test; no effect |
+| 0x06 | CONTROL | R/W | Bit fields | MUTE (resets to 1), SPLIT_CUE, CLEAR_OVERFLOW (applied by COMMIT like every other bit, then cleared in both banks; reads 0) |
+| 0x07 | COMMIT | W | 1 bit | Write 1: copy shadow registers to the active bank |
+| 0x08 | SCRATCH | R/W | 32-bit | Link test; written directly, not through COMMIT; no effect |
 | 0x10 | A\_TRIM | R/W | Q4.20 | Trim gain |
 | 0x11-0x13 | A\_EQ\_LOW, A\_EQ\_MID, A\_EQ\_HIGH | R/W | Q4.20 | 0 = kill, 1.0 = flat, 2.0 = +6 dB |
 | 0x14 | A\_SVF\_G | R/W | Q2.22 | tan(pi fc / Fs), below 4 |
@@ -411,6 +420,26 @@ Fixed-point values are right-aligned and sign-extended to 32 bits. Unused bits r
 | DISPLAY | [6:0], [13:7], [20:14], [27:21] | Digit 0 (rightmost) to digit 3 (leftmost); bit 0 = segment a to bit 6 = segment g |
 
 The register map in this document is FPGA_REV major version 1.
+
+### Reset defaults and standalone mode
+
+Reset loads the same values into the shadow and active banks. Registers not listed reset to 0.
+
+| Register | Reset value | Meaning |
+| --- | --- | --- |
+| CONTROL | 0x00000001 | MUTE set |
+| x\_TRIM, x\_EQ\_LOW, x\_EQ\_MID, x\_EQ\_HIGH | 0x00100000 | 1.0: unity trim, flat EQ |
+| x\_SVF\_G | 0 | g = 0 (d = 1, inside the a1 convergence range) |
+| x\_SVF\_K | 0x00400000 | k = 1.0 (Q = 1, as the firmware uses) |
+| x\_SVF\_MODE | 0 | Filter off |
+| x\_GAIN, MASTER\_GAIN, HP\_CUE\_GAIN, HP\_MASTER\_GAIN | 0 | All output gains zero (FR-19) |
+| LIMIT\_THRESH | 0x02D4F0D8 | -3 dBFS |
+| ECHO\_DELAY | 24007 | One beat at 120 BPM |
+| ECHO\_FEEDBACK, ECHO\_WET, ECHO\_ON | 0 | Echo off |
+| SMOOTH\_SHIFT | 0x00000078 | Normal 8, crossfader 7 |
+| DISPLAY | 0 | Blank |
+
+Standalone mode (SW6, FR-24) overrides only the audio path. While it is on, the DSP uses the reset defaults above with these exceptions: MUTE clear, x\_GAIN = 1.0, MASTER\_GAIN = 1.0, both x\_CUE = 1 and HP\_CUE\_GAIN = 1.0, so both decks reach master and cue. The SPI link and the register banks keep working, and STATUS.MUTED reports the active CONTROL.MUTE bit, not the standalone override. When SW6 turns off, the active bank takes over and the smoothers ramp to it.
 
 ## Hardware and interconnect
 
