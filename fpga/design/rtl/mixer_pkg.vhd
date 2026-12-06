@@ -5,6 +5,7 @@
 -- _FRAC constants are the width in bits of decimal value section of the original prefix word 
 --      (if _WIDTH is 32 and _FRAC is 26, that 32 bit word will have a sign bit, 5 whole number bits, and 26 fraction bits) aka, Q5.26 comes from: 5 whole-number bits and 26 fraction bits
 -- _WIDTH and _FRAC are standardized across modules so samples passed between modules are not truncated
+--
 
 library ieee;
 use ieee.std_logic_1164.all;

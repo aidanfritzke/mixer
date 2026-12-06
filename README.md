@@ -5,3 +5,17 @@ This is a two-deck, club-style DJ mixer. The Basys 3 FPGA processes all audio sa
 FPGA implementation by Claude Opus 5.5 with comments-by-humans (github.com/aidanfritzke/comments-by-humans).
 
 MCU implementation by Claude Opus 5.5 only (i dont know software).
+
+## FPGA regression
+
+Requires GHDL and VUnit (`pip install vunit_hdl`). Run every testbench with:
+
+```
+python fpga/sim/run.py
+```
+
+A pre-commit hook runs the same regression and blocks the commit if any test fails. Enable it once per clone:
+
+```
+git config core.hooksPath .githooks
+```

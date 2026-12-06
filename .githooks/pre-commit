@@ -1,0 +1,19 @@
+#!/bin/sh
+# Pre-commit hook for the FPGA regression (VR-02, VR-03).
+# Enable once per clone with: git config core.hooksPath .githooks
+# EXPLAINED(human) c03
+# this git hook runs the full fpga design regression suite on every commit
+# if the regression fails, the commit is blocked preventing bad code from entering the repo
+cd "$(git rev-parse --show-toplevel)" || exit 1
+for py in python py; do
+  if "$py" -c "import vunit" >/dev/null 2>&1; then
+    echo "pre-commit: running FPGA regression ($py fpga/sim/run.py)"
+    if "$py" fpga/sim/run.py; then
+      exit 0
+    fi
+    echo "pre-commit: regression failed; commit blocked" >&2
+    exit 1
+  fi
+done
+echo "pre-commit: no Python with VUnit found; commit blocked" >&2
+exit 1
